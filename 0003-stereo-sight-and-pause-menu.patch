@@ -1,0 +1,665 @@
+diff --git a/src/frontend/sdl/frame_controls.cpp b/src/frontend/sdl/frame_controls.cpp
+index 4c3d117..1d3fc9d 100644
+--- a/src/frontend/sdl/frame_controls.cpp
++++ b/src/frontend/sdl/frame_controls.cpp
+@@ -201,6 +201,9 @@ void FrameControls::key(SdlInput& input, SDL_Scancode code, bool down) {
+ void FrameControls::release(SdlInput& input) {
+   for (int i = 0; i < SDL_SCANCODE_COUNT; ++i)
+     if (held_[i]) key(input, static_cast<SDL_Scancode>(i), false);
++  input.menu_mouse = {};
++  pointer_ = {};
++  back_ = menu_held_ = suppress_ = true;
+   dash.clear();
+   framevr::toggle_map = false;
+   framevr::directional_jets = false;
+@@ -227,7 +230,7 @@ void FrameControls::poll(SdlInput& input, bool mission, bool can_exit) {
+     auto get = xr_info<XrActionStateGetInfo>(XR_TYPE_ACTION_STATE_GET_INFO);
+     get.action = actions_[i];
+     if (i >= LeftPose) {
+-      if (!mission) continue;
++      if (!mission && i == LeftPose) continue;
+       auto active_pose = xr_info<XrActionStatePose>(XR_TYPE_ACTION_STATE_POSE);
+       if (xrGetActionStatePose(xr_session(), &get, &active_pose) != XR_SUCCESS || !active_pose.isActive) continue;
+       auto loc = xr_info<XrSpaceLocation>(XR_TYPE_SPACE_LOCATION);
+@@ -290,9 +293,69 @@ void FrameControls::poll(SdlInput& input, bool mission, bool can_exit) {
+     }
+     if (++sample_ == 1) std::fprintf(stderr, "[vr] synthetic pilot poses enabled\n");
+   }
++  if (test_poses_ && sample_ >= 65 && SDL_GetHintBoolean("MW3_FRAME_TEST_MENU",false)) {
++    // Use the real menu, cockpit and pointer paths. No direct dialog commands.
++    if (mission) {
++      down[Back] = sample_ == 68 || sample_ == 81;
++      down[Menu] = (!menu_visit_ && sample_ >= 95 && sample_ < 104) ||
++                   (menu_visit_ == 2 && sample_ >= 212 && sample_ < 222);
++      if (sample_ >= 145 && sample_ < 165) {
++        hands[1].pose = {{0,0,0,1},offset(faces[D::Exit-1].centre,{0,0,1},.09f)};
++        down[Fire] = sample_ >= 150;
++      }
++    } else {
++      if (mission_) {
++        ++menu_visit_;
++        menu_sample_ = 0;
++      }
++      ++menu_sample_;
++      const bool quit = sample_ >= 212;
++      // Upper left Resume and the Quit lamp immediately below it.
++      const float u = quit ? -.586f : -.81f, v = quit ? -.414f : -.76f;
++      hands[1] = {{{0,0,0,1},{.95f*u,-.95f*v/framevr::menu_aspect,-.4f}},true,1.f};
++      const bool click = menu_visit_ <= 3 && menu_sample_ >= 44 && menu_sample_ < 50;
++      down[Fire] = click && sample_ < 145;
++      down[Back] = click && sample_ >= 145 && !quit;
++      down[Jump] = click && quit;
++      if (click && menu_sample_ == 44)
++        std::fprintf(stderr,"[vr] pause test %s\n",quit ? "A Quit" : down[Fire] ? "trigger Resume" : "B Resume");
++    }
++  }
++  // Holding Menu through Resume cannot reopen pause. Keep Escape down
++  // until the dialog acquires input, even at a slower simulation rate.
++  if (!down[Menu]) menu_held_ = false;
++  else if (!mission) menu_held_ = true;
++  down[Menu] &= !menu_held_;
++  // No clicks across pause, debrief, focus or load boundaries.
++  if (mission != mission_) {
++    pointer_ = {};
++    input.menu_mouse = {};
++    suppress_ = true;
++  }
++  if (!down[Fire] && !down[Jump] && !down[Zoom]) suppress_ = false;
++  if (suppress_) down[Fire] = down[Jump] = down[Zoom] = false;
++  if (!mission) {
++    const auto& h = hands[1];
++    XrVector2f move = {curve(sticks[Aim].x),curve(sticks[Aim].y)};
++    if (!move.x && !move.y) move = {curve(sticks[Drive].x),curve(sticks[Drive].y)};
++    if (!move.x && !move.y)
++      move = {float(down[Nav])-float(down[Reverse]), float(down[GetUp])-float(down[Crouch])};
++    pointer_.update(h.pose.position, rotate3(h.pose.orientation,{0,0,-1}), h.visible, move,
++                    framevr::menu_aspect, down[Fire], down[Jump], xr_dt());
++    auto& mouse = input.menu_mouse;
++    mouse.active = true;
++    mouse.x = pointer_.x;
++    mouse.y = pointer_.y;
++    mouse.latched |= pointer_.select && !mouse.pressed;
++    mouse.pressed = pointer_.select;
++  }
++  if (mission && down[Back] && !back_ && !down[Menu]) dispatch(D::Orders,braking_,test_poses_);
++  back_ = down[Back];
+   const bool blocked = !mission || down[View] || down[Menu] || down[Back] || seat_ != xr_seat_generation();
+-  dash.can_exit = can_exit;
+-  if (!blocked) refresh_panel();
++  if (blocked) dash.clear();
++  else refresh_panel();
++  dash.can_exit = mission && can_exit;
++  dash.pause_key = mission && !can_exit;
+   if (!mission) braking_ = false;
+   auto shortcut = [&](Slot slot, D::Button action) {
+     if (chord_[slot].sample(down[slot], down[Modifier] && mission, !blocked))
+@@ -304,17 +367,17 @@ void FrameControls::poll(SdlInput& input, bool mission, bool can_exit) {
+   shortcut(Mode, D::Clear);
+   shortcut(Align, D::Stop);
+   if (blocked) {
+-    dash.clear();
+     framevr::toggle_map = false;
+   } else {
+     dash.remaining -= std::clamp(xr_dt(),0.f,.05f);
+     if (dash.remaining <= 0) dash.pulse = D::None;
+     for (int i=0; i<2; ++i) {
+       auto& h = hands[i];
+-      const int over = h.visible ? D::hit(h.pose.position,rotate3(h.pose.orientation,{0,0,-1}),dash.can_exit) : D::None;
++      const int over = h.visible ? D::hit(h.pose.position,rotate3(h.pose.orientation,{0,0,-1}),dash.can_exit || dash.pause_key) : D::None;
+       const int press = dash.update(i,over,down[i ? Fire : Zoom],xr_dt());
+       if (press == D::Map) framevr::toggle_map = true;
+-      if (press > D::Shutdown) dispatch(press, braking_, test_poses_);
++      if (press == D::Exit && dash.pause_key) down[Menu] = true;
++      else if (press > D::Shutdown) dispatch(press, braking_, test_poses_);
+       else if (press && press != D::Map && press != D::Near && press != D::Far && press != D::Lights) {
+         dash.pulse = press;
+         dash.remaining = .075f;  // span at least one 30 Hz game tick
+@@ -371,13 +434,13 @@ void FrameControls::poll(SdlInput& input, bool mission, bool can_exit) {
+   key(input, SDL_SCANCODE_PAGEDOWN, jets.right);
+   key(input, SDL_SCANCODE_INSERT, jets.turn_left);
+   key(input, SDL_SCANCODE_PAGEUP, jets.turn_right);
+-  const auto drive = sticks[Drive];
++  const auto drive = mission ? sticks[Drive] : XrVector2f{};
+   key(input, SDL_SCANCODE_UP, drive.y > .38f);
+   key(input, SDL_SCANCODE_DOWN, drive.y < -.38f);
+   key(input, SDL_SCANCODE_LEFT, drive.x < -.38f);
+   key(input, SDL_SCANCODE_RIGHT, drive.x > .38f);
+-  key(input, SDL_SCANCODE_ESCAPE, down[Back] || down[Menu]);
+-  key(input, SDL_SCANCODE_RETURN, mission ? down[Weapon] : down[Jump] || down[Fire]);
++  key(input, SDL_SCANCODE_ESCAPE, mission ? down[Menu] : down[Back]);
++  key(input, SDL_SCANCODE_RETURN, mission && down[Weapon]);
+   key(input, SDL_SCANCODE_SPACE, mission && down[Fire]);
+   key(input, SDL_SCANCODE_J, mission && down[Jump]);
+   key(input, SDL_SCANCODE_KP_0, mission && down[Zoom]);
+diff --git a/src/frontend/sdl/frame_controls.h b/src/frontend/sdl/frame_controls.h
+index 311fccb..0114639 100644
+--- a/src/frontend/sdl/frame_controls.h
++++ b/src/frontend/sdl/frame_controls.h
+@@ -22,6 +22,8 @@ private:
+   XrAction actions_[Count] = {};
+   std::array<bool, SDL_SCANCODE_COUNT> held_ = {};
+   XrSpace spaces_[2]{};
++  MenuPointer pointer_;
++  bool back_ = false, menu_held_ = false, suppress_ = false;
+   WristAim wrist_;
+   GripButton chord_[Count]{};
+   bool braking_ = false;
+@@ -29,7 +31,7 @@ private:
+   float curl_ = .7f;
+   bool recenter_ = false;
+   bool test_poses_ = false, test_orders_ = false, tested_exit_ = false;
+-  unsigned sample_ = 0;
++  unsigned sample_ = 0, menu_sample_ = 0, menu_visit_ = 0;
+   bool mission_ = false;
+   void key(SdlInput& input, SDL_Scancode code, bool down);
+ };
+diff --git a/src/frontend/sdl/frame_dashboard.h b/src/frontend/sdl/frame_dashboard.h
+index 55ee92a..6821174 100644
+--- a/src/frontend/sdl/frame_dashboard.h
++++ b/src/frontend/sdl/frame_dashboard.h
+@@ -18,6 +18,7 @@ struct Dashboard {
+   // Keep the shader's cap ranges in sync with the exported mesh.
+   static_assert(Orders == 18 && Mate1 == 26 && Mate4 == 29 && Five == 37 && Exit == 43);
+   bool can_exit = false, orders = false;
++  bool pause_key = false;
+   unsigned available = 0, selected = 0;
+   struct Finger {
+     bool was_down{}, captured{}, needs_release{};
+@@ -30,7 +31,7 @@ struct Dashboard {
+   float remaining{};
+   static float dot(XrVector3f a, XrVector3f b) { return a.x*b.x + a.y*b.y + a.z*b.z; }
+   static int hit(XrVector3f origin, XrVector3f ray, bool show_exit = false) {
+-    float nearest = .52f;
++    float nearest = 1.1f;
+     int button = None;
+     for (int i = 0; i < (show_exit ? Exit : Jettison); ++i) {
+       const auto& k = faces[i];
+@@ -39,7 +40,7 @@ struct Dashboard {
+       if (facing < .35f) continue;
+       const auto start = offset(origin,k.centre,-1);
+       const float t = dot(start,normal) / facing;
+-      if (t < -.012f || t > nearest) continue;
++      if (t < -.012f || t > nearest || (i+1 != Exit && t > .52f)) continue;
+       const auto point = offset(start,ray,t);
+       if (std::abs(dot(point,k.right)) > k.half_width+.002f ||
+           std::abs(dot(point,k.up)) > k.half_height+.002f) continue;
+@@ -54,7 +55,7 @@ struct Dashboard {
+       f = {};
+       f.needs_release = wait;
+     }
+-    can_exit = orders = false;
++    can_exit = orders = pause_key = false;
+     available = selected = 0;
+     pulse = None;
+     remaining = 0;
+@@ -86,7 +87,7 @@ struct Dashboard {
+     }
+     // Even a blank crew slot consumes the trigger. Never fire through the panel.
+     if ((over >= Mate1 && over <= Mate4 && !(available & (1u << (over-Mate1)))) ||
+-        (over == Exit && !can_exit)) {
++        (over == Exit && !can_exit && !pause_key)) {
+       f.latched = None;
+       return None;
+     }
+diff --git a/src/frontend/sdl/frame_hands.cpp b/src/frontend/sdl/frame_hands.cpp
+index 58205a6..1f7c1e3 100644
+--- a/src/frontend/sdl/frame_hands.cpp
++++ b/src/frontend/sdl/frame_hands.cpp
+@@ -25,7 +25,7 @@ struct Gloves {
+   SDL_GPUTexture *depth{}, *labels{};
+   SDL_GPUSampler* sampler{};
+   Uint32 key_indices{};
+-  SDL_GPUGraphicsPipeline* pipeline{};
++  SDL_GPUGraphicsPipeline *pipeline{}, *reticle{};
+ } gpu;
+ 
+ struct Constants {
+@@ -128,6 +128,7 @@ void destroy_gloves(SDL_GPUDevice* device) {
+   if (gpu.depth) SDL_ReleaseGPUTexture(device, gpu.depth);
+   if (gpu.vertices) SDL_ReleaseGPUBuffer(device, gpu.vertices);
+   if (gpu.indices) SDL_ReleaseGPUBuffer(device, gpu.indices);
++  if (gpu.reticle) SDL_ReleaseGPUGraphicsPipeline(device, gpu.reticle);
+   if (gpu.pipeline) SDL_ReleaseGPUGraphicsPipeline(device, gpu.pipeline);
+   gpu = {};
+ }
+@@ -157,10 +158,20 @@ bool create_gloves(SDL_GPUDevice* device, Uint32 width, Uint32 height) {
+     info.target_info.has_depth_stencil_target = true;
+     info.target_info.depth_stencil_format = SDL_GPU_TEXTUREFORMAT_D16_UNORM;
+     gpu.pipeline = SDL_CreateGPUGraphicsPipeline(device, &info);
++    // Same render pass and shaders. Only the sight needs soft, blended edges.
++    colour.blend_state.enable_blend = true;
++    colour.blend_state.src_color_blendfactor = SDL_GPU_BLENDFACTOR_SRC_ALPHA;
++    colour.blend_state.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
++    colour.blend_state.color_blend_op = SDL_GPU_BLENDOP_ADD;
++    colour.blend_state.src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ZERO;
++    colour.blend_state.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
++    colour.blend_state.alpha_blend_op = SDL_GPU_BLENDOP_ADD;
++    info.depth_stencil_state.enable_depth_write = false;
++    gpu.reticle = SDL_CreateGPUGraphicsPipeline(device, &info);
+     SDL_ReleaseGPUShader(device, fs);
+   }
+   SDL_ReleaseGPUShader(device, vs);
+-  if (!gpu.pipeline) return false;
++  if (!gpu.pipeline || !gpu.reticle) return false;
+   SDL_GPUTextureCreateInfo depth{};
+   depth.type = SDL_GPU_TEXTURETYPE_2D;
+   depth.format = SDL_GPU_TEXTUREFORMAT_D16_UNORM;
+@@ -204,6 +215,17 @@ void draw_gloves(SDL_GPUCommandBuffer* cmd, SDL_GPUTexture* const targets[2]) {
+     SDL_BindGPUIndexBuffer(pass, &ib, SDL_GPU_INDEXELEMENTSIZE_16BIT);
+     const SDL_GPUTextureSamplerBinding textures[] = {{gpu.labels,gpu.sampler},{targets[2],gpu.sampler}};
+     SDL_BindGPUFragmentSamplers(pass,0,textures,2);
++    if (framevr::sight.radius > 0) {
++      const auto& s = framevr::sight;
++      data.eye[3] = -2;
++      for (int j = 0; j < 3; ++j) data.focus[j] = s.center[j];
++      data.focus[3] = s.radius;
++      data.gauges[0] = float(s.state);
++      SDL_BindGPUGraphicsPipeline(pass, gpu.reticle);
++      SDL_PushGPUVertexUniformData(cmd, 0, &data, sizeof data);
++      SDL_DrawGPUPrimitives(pass, 6, 1, 0, 0);
++      SDL_BindGPUGraphicsPipeline(pass, gpu.pipeline);
++    }
+     data.eye[3] = -1;
+     for (int side=0; side<2; ++side) {
+       const auto& f = dash.finger[side];
+@@ -214,7 +236,7 @@ void draw_gloves(SDL_GPUCommandBuffer* cmd, SDL_GPUTexture* const targets[2]) {
+     data.gauges[1] = framevr::coolant;
+     data.gauges[2] = dash.dim ? .54f : 1.f;
+     data.gauges[3] = float((dash.available << 4) | dash.selected |
+-                           (dash.orders ? 256u : 0u) | (dash.can_exit ? 512u : 0u));
++                           (dash.orders ? 256u : 0u) | (dash.can_exit ? 512u : dash.pause_key ? 1024u : 0u));
+     data.radar[0] = framevr::radar_x;
+     data.radar[1] = framevr::radar_y;
+     data.radar[2] = framevr::radar_size;
+diff --git a/src/frontend/sdl/frame_hands.glsl b/src/frontend/sdl/frame_hands.glsl
+index 4164df2..5b5834d 100644
+--- a/src/frontend/sdl/frame_hands.glsl
++++ b/src/frontend/sdl/frame_hands.glsl
+@@ -21,7 +21,18 @@ void main() {
+   uv=vec2(0);
+   kind=0;
+   vec3 point;
+-  if (eye.w<0.) {
++  if (eye.w < -1.5) {
++    const vec2 corners[6]=vec2[6](vec2(-1,-1),vec2(1,-1),vec2(-1,1),
++                                vec2(-1,1),vec2(1,-1),vec2(1,1));
++    kind=7;
++    uv=corners[gl_VertexIndex];
++    vec3 forward=normalize(focus.xyz);
++    vec3 right=normalize(cross(forward,vec3(0,1,0)));
++    point=focus.xyz+(uv.x*right+uv.y*cross(right,forward))*focus.w;
++    int state=int(gauges.x);
++    colour=state==1 ? vec3(1.,.25,.10) : state==2 ? vec3(1.,.84,.15)
++           : state==3 ? vec3(.96,.48,.13) : vec3(.22,1.,.42);
++  } else if (eye.w<0.) {
+     point=vec3(positionX.xyz)*.0001;
+     kind=int(round(tint.a*255.));
+     float tag=float(positionX.w);
+@@ -36,7 +47,8 @@ void main() {
+     colour*=gauges.z;
+     if (kind<=2 && tag>0.) {
+       int state=int(gauges.w);
+-      if (tag==43. && (state & 512)==0) {
++      if (tag==43. && kind==1 && (state & 1024)!=0) colour=vec3(.55,.32,.11)*gauges.z;
++      if (tag==43. && (state & 1536)==0) {
+         gl_Position=vec4(2,2,2,1);
+         return;
+       }
+@@ -78,6 +90,19 @@ layout(location=2) flat in int kind;
+ layout(location=0) out vec4 pixel;
+ void main() {
+   vec3 c=colour;
++  if (kind==7) {
++    // Open ring, four ticks and a pinprick centre. Keep the strokes legible
++    // at the far clip without inflating the ring around a distant contact.
++    vec2 a=abs(uv);
++    float r=length(a), px=max(.001,length(fwidth(uv))*.7071);
++    float stroke=max(.031,.59*px);
++    float tick=max(min(a.x,a.y),abs(max(a.x,a.y)-.73)-.14);
++    float ring=max(abs(r-.58),.14-min(a.x,a.y));
++    float edge=min(min(tick,ring),r-.026)-stroke;
++    float light=1.-smoothstep(-.5*px,.5*px,edge);
++    pixel=vec4(mix(vec3(.015,.055,.040),c,light),.94-.94*smoothstep(0.,1.25*px,edge));
++    return;
++  }
+   if (kind==2) {
+     float a=texture(labels,uv).r;
+     if(a<.13) discard;
+diff --git a/src/frontend/sdl/frame_pilot.h b/src/frontend/sdl/frame_pilot.h
+index 8e851c8..a3794f4 100644
+--- a/src/frontend/sdl/frame_pilot.h
++++ b/src/frontend/sdl/frame_pilot.h
+@@ -6,6 +6,34 @@
+ #include <cmath>
+ 
+ namespace sdlfe {
++struct MenuPointer {
++  float x{}, y{}, held_x{}, held_y{};
++  bool stick{}, ready{}, have_ray{}, select{};
++  // The submitted menu quad is centred two metres ahead of the seat.
++  void update(XrVector3f p, XrVector3f ray, bool valid, XrVector2f move, float aspect,
++              bool trigger, bool accept, float dt) {
++    const float t = ray.z < -.001f ? (-2.f-p.z)/ray.z : -1.f;
++    const float u = (p.x + t*ray.x)/.95f, v = -(p.y + t*ray.y)*aspect/.95f;
++    const bool hit = valid && t>0 && std::abs(u)<=1 && std::abs(v)<=1;
++    if (move.x || move.y) {
++      stick = true;
++      held_x = u;
++      held_y = v;
++      const float step = 1.6f*std::clamp(dt,0.f,.05f);
++      x = std::clamp(x+step*move.x,-.998f,.998f);
++      y = std::clamp(y-step*move.y*aspect,-.998f,.998f);
++    } else if (hit) {
++      // Do not take the cursor back from the stick for ordinary hand tremor.
++      if (!have_ray || std::hypot(u-held_x,v-held_y)>.055f) stick = false;
++      if (!stick) { x = u; y = v; }
++    }
++    have_ray = hit;
++    if (!trigger && !accept) ready = true;
++    select = ready && (accept || (trigger && (hit || stick)));
++    if (trigger && !hit && !stick) ready = false;
++  }
++};
++
+ // Sample the modifier on the button edge. Releasing grip first mustn't
+ // turn the rest of a chord into an ordinary press (or vice versa).
+ struct GripButton {
+diff --git a/src/frontend/sdl/frame_xr.cpp b/src/frontend/sdl/frame_xr.cpp
+index 91788f7..d79918a 100644
+--- a/src/frontend/sdl/frame_xr.cpp
++++ b/src/frontend/sdl/frame_xr.cpp
+@@ -345,6 +345,7 @@ float xr_dt() { return xr.dt; }
+ void xr_recenter() { xr.recenter = true; }
+ 
+ int xr_begin() {
++  framevr::sight = {};
+   // Some app-loop passes process messages or change game mode without a flip.
+   if (xr.failed || (xr.pending && !end_frame()) || !poll_events()) return -1;
+   if (!xr.running) {
+@@ -469,6 +470,11 @@ bool copy_layers(SDL_GPUTexture* panel, bool world) {
+       SDL_CopyGPUTextureToTexture(pass, &src, &dst, s.rect.extent.width, s.rect.extent.height, 1, false);
+     }
+     const char* dir = world && xr.stereo_frames == 59 ? std::getenv("MW3_FRAME_CAPTURE") : nullptr;
++    static unsigned menu_frames = 0;
++    if (!world && panel && xr.stereo_frames > 40 && ++menu_frames == 35 && std::getenv("MW3_FRAME_CAPTURE"))
++      dir = std::getenv("MW3_FRAME_MENU_CAPTURE");
++    if (dir) std::fprintf(stderr, "[vr] captured %s, sight %.2f %.2f %.2f r %.3f\n", world?"scene":"menu",
++      framevr::sight.center[0],framevr::sight.center[1],framevr::sight.center[2],framevr::sight.radius);
+     const bool dump = dir && *dir && SDL_CreateDirectory(dir);
+     if (dir && *dir && !dump) std::fprintf(stderr, "[vr] capture directory: %s\n", SDL_GetError());
+     if (dump) {
+@@ -522,6 +528,7 @@ void xr_present(SDL_GPUTexture* panel, float aspect) {
+   const auto offset = rotate_y(xr.seat.orientation, {0, 0, -2});
+   quad.pose.position.x += offset.x;
+   quad.pose.position.z += offset.z;
++  if (!world && aspect > 0) framevr::menu_aspect = aspect;
+   quad.size = {1.9f, 1.9f / aspect};
+   if (world) {
+     quad.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+diff --git a/src/frontend/sdl/mw3_main.cpp b/src/frontend/sdl/mw3_main.cpp
+index 7cceb31..3919737 100644
+--- a/src/frontend/sdl/mw3_main.cpp
++++ b/src/frontend/sdl/mw3_main.cpp
+@@ -2179,6 +2179,15 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
+           launch_state = app.current();
+           if (auto* st = dynamic_cast<const mech3::State*>(launch_state)) std::printf("mw3: state %s (frame %d)\n", st->name(), shots);
+         }
++#ifdef MW3_FRAME
++        // Direct --mission launches bypass the main menu's --win hook.
++        // Set the result only in the finite controller test. The overhead
++        // button must still dispatch the game's mission-complete command.
++        static int cockpit_frames = 0;
++        if (a.win > 0 && controls.testing_orders() && app.current() == &mech3::states().core &&
++            ++cockpit_frames == a.win)
++          mech3::missions().ended = 1;
++#endif
+         // Counted from the first frame with the scene: then every frame shown
+         // (the pause and end screens draw none, and --frames must still end the run).
+         if (!a.shot_any && !engine.drew_scene() && shots == 0) return;
+diff --git a/src/frontend/sdl/sdl_input.cpp b/src/frontend/sdl/sdl_input.cpp
+index 5694cfe..dc33779 100644
+--- a/src/frontend/sdl/sdl_input.cpp
++++ b/src/frontend/sdl/sdl_input.cpp
+@@ -619,6 +619,19 @@ int32_t SdlInput::mouse_state(platform::MouseState* out) {
+   bool raw = raw_source() && raw_counts(&rx, &ry) && (rx != 0 || ry != 0);
+   raw = raw || (raw_peeked_ && raw_source()), raw_peeked_ = false;  // counts mouse_pending took in
+   if (!opened_[kMouse] || !acquired_[kMouse]) return lost_[kMouse] ? kInputLost : kNotAcquired;
++#ifdef MW3_FRAME
++  if (menu_mouse.active) {
++    // Place the game cursor in the current dialog's own coordinate system.
++    // Do this at read time, after the dialog has acquired its mouse.
++    zin::mouse_set(menu_mouse.x, menu_mouse.y);
++    *out = platform::MouseState{};
++    out->buttons[0] = (menu_mouse.pressed || menu_mouse.latched) ? 0x80 : 0;
++    menu_mouse.latched = false;
++    dx_ = dy_ = dz_ = held_x_ = held_y_ = 0;
++    carry_x_ = carry_y_ = exact_x_ = exact_y_ = 0;
++    return 0;
++  }
++#endif
+   if (muted()) {  // let go in a mission: no motion, no buttons
+     *out = platform::MouseState{};
+     dx_ = dy_ = dz_ = 0, held_x_ = held_y_ = 0;
+diff --git a/src/frontend/sdl/sdl_input.h b/src/frontend/sdl/sdl_input.h
+index 589b695..461d9a2 100644
+--- a/src/frontend/sdl/sdl_input.h
++++ b/src/frontend/sdl/sdl_input.h
+@@ -143,6 +143,12 @@ class SdlInput : public platform::Input {
+   bool in_window() const { return win_; }  // as of the last refresh
+   void refresh();  // the capture as the window, the state and the release say
+ 
++#ifdef MW3_FRAME
++  struct MenuMouse {
++    bool active{}, pressed{}, latched{};
++    float x{}, y{};
++  } menu_mouse;
++#endif
+   // From the message pump: every SDL input event passes through here.
+   void on_event(const SDL_Event& e);
+ 
+diff --git a/src/gamez/zclass/frame_camera.h b/src/gamez/zclass/frame_camera.h
+index 5573f72..8030d6c 100644
+--- a/src/gamez/zclass/frame_camera.h
++++ b/src/gamez/zclass/frame_camera.h
+@@ -15,6 +15,7 @@ namespace zcls {
+ // Y and Z for the rasterizer. The source camera and OpenXR are both Y up,
+ // -Z forward. A metre of head translation is a metre in the mission.
+ inline void apply_eye_pose(const framevr::Eye& eye) {
++  std::copy_n(zmth::matrix_stack().matrix().m, 12, framevr::seat);
+   const auto& r = eye.orientation;
+   const float q[4] = {r[3], r[0], r[1], r[2]};
+   zmth::Mat34 local;
+diff --git a/src/mech3/hud.cpp b/src/mech3/hud.cpp
+index 3de44de..2549c8c 100644
+--- a/src/mech3/hud.cpp
++++ b/src/mech3/hud.cpp
+@@ -1604,6 +1604,19 @@ void HudReticle::place(float fx, float fy) {
+   zoom.follow(get_x(), get_y());
+ }
+ 
++#ifdef MW3_FRAME
++void HudReticle::draw() {
++  if (!framevr::active) return Image::draw();
++  if (!image || !source || aim_distance <= 0) return;
++  float dx = 0, dy = 0;
++  if (previewed) {
++    dx = 2.f * (x - kept_x) * std::tan(.5f * framevr::hud_fov[0]) / hud_hooks().display_w();
++    dy = 2.f * (kept_y - y) * std::tan(.5f * framevr::hud_fov[1]) / hud_hooks().display_h();
++  }
++  framevr::sight = framevr::locate_sight(aim_point, dx, dy, zoom.zoom, locked ? 1 : state);
++}
++#endif
++
+ void HudReticle::preview_at(float fx, float fy) {
+   HudHooks& k = *g_hooks;
+   const int32_t hw = k.display_w() / 2, hh = k.display_h() / 2;
+@@ -1713,6 +1726,13 @@ void HudReticle::set_miss(const float* p, float far_z) {
+ 
+ // Mech3.exe 1.2 @ 0x00443660
+ void HudZoomWindow::follow(int32_t px, int32_t py) {
++#ifdef MW3_FRAME
++  // Keep the magnifier on the instrument panel, clear of the stereo sight.
++  if (framevr::active) {
++    px = hud_hooks().display_w() * 3 / 4;
++    py = hud_hooks().display_h() / 3;
++  }
++#endif
+   if (!(flags & ztwod::kHidden) || zoom != 0.0f) set_rect(px - base_w / 2, py - base_h / 2, base_w, base_h);
+ }
+ 
+@@ -2980,7 +3000,11 @@ void HudReticle::update(float dt) {
+   zoom.update(dt);
+   Hud* h = static_cast<Hud*>(source);
+   if (h && h->mech && hud_hooks().mech_dead(h->mech) && h->active == 0) return;
++#ifdef MW3_FRAME
++  if (framevr::active || (zoom.flags & ztwod::kHidden)) Image::update(dt);
++#else
+   if (zoom.flags & ztwod::kHidden) Image::update(dt);
++#endif
+   if (!fclock::state().drawing) step(dt);  // ours (BT-47): the step's under the fixed clock
+ }
+ 
+diff --git a/src/mech3/hud.h b/src/mech3/hud.h
+index 632608e..02d7660 100644
+--- a/src/mech3/hud.h
++++ b/src/mech3/hud.h
+@@ -507,6 +507,9 @@ class HudReticle : public ztwod::Image {
+   // aim worked out, the zoom window following.
+   void place(float fx, float fy);
+   // Ours (BT-50, docs/fixed-clock.md): drawn at (fx, fy) as place puts it, nothing aimed, until preview_end.
++#ifdef MW3_FRAME
++  void draw() override;
++#endif
+   void preview_at(float fx, float fy);
+   void preview_end();
+   void aim();                        // 0x00444350: the ray through the reticle into the world
+diff --git a/src/platform/frame_vr.h b/src/platform/frame_vr.h
+index d3f93a0..f199500 100644
+--- a/src/platform/frame_vr.h
++++ b/src/platform/frame_vr.h
+@@ -3,12 +3,41 @@
+ // Shared on the game/render thread. Both views are from the same predicted
+ // display time, in OpenXR coordinates relative to the recentered seat.
+ #ifdef MW3_FRAME
++#include <cmath>
+ namespace framevr {
+ struct Eye {
+   float position[3] = {};                    // metres
+   float orientation[4] = {0, 0, 0, 1};       // xyzw
+   float fov[4] = {-0.8f, 0.8f, 0.8f, -0.8f}; // left, right, up, down in radians
+ };
++// Unmodified camera-to-world matrix before the runtime pose is applied.
++// Each eye draws the same point, even with a translated or rolled headset.
++struct Sight {
++  float center[3]{}, radius{};
++  int state{};
++};
++inline float seat[12]{};
++inline Sight sight;
++
++inline Sight locate_sight(const float world[3], float preview_x, float preview_y, float zoom, int state) {
++  Sight out{};
++  for (int axis = 0; axis < 3; ++axis)
++    for (int j = 0; j < 3; ++j)
++      out.center[axis] += (world[j] - seat[9+j]) * seat[3*axis+j];
++  const float depth = -out.center[2];
++  if (!(depth > .05f)) return {};
++  // The pointer can advance between simulation steps. Keep its sampled depth.
++  out.center[0] += depth * preview_x;
++  out.center[1] += depth * preview_y;
++  const auto* c = out.center;
++  const float distance = std::sqrt(c[0]*c[0] + c[1]*c[1] + depth*depth);
++  if (!std::isfinite(distance)) return {};
++  out.radius = distance * (.009f + 1.3f / (distance + 44.f)) * (1.f - .24f * zoom);
++  out.state = state;
++  return out;
++}
++
++inline float menu_aspect = 4.f/3.f;
+ inline Eye eyes[2];
+ // HUD values observed on the game thread. The instrument faces sample the
+ // same completed panel as OpenXR, including the moving radar centre.
+diff --git a/tools/frame/test_camera.cpp b/tools/frame/test_camera.cpp
+index 2601f77..7db9c73 100644
+--- a/tools/frame/test_camera.cpp
++++ b/tools/frame/test_camera.cpp
+@@ -51,6 +51,19 @@ int main() {
+       zmth::translate(5, 7, 9);
+       float base[3]; std::memcpy(base,storage.m+9,sizeof base);
+       zcls::apply_eye_pose(e);
++      // Both eyes use the unshifted, rotated camera as the same world anchor.
++      float contact[3] = {base[0]-80.f, base[1], base[2]};
++      auto near = framevr::locate_sight(contact,0,0,0,2);
++      expect(near.center[0],0); expect(near.center[1],0); expect(near.center[2],-80);
++      assert(near.state==2 && near.radius>0);
++      auto zoom = framevr::locate_sight(contact,.01f,-.02f,1,1);
++      expect(zoom.center[0],.8f); expect(zoom.center[1],-1.6f);
++      assert(zoom.radius < near.radius);
++      contact[0] = base[0]-800.f;
++      auto far = framevr::locate_sight(contact,0,0,0,0);
++      assert(far.radius/800.f < near.radius/80.f && far.radius/800.f >= .009f);
++      contact[0] = base[0]+1;
++      assert(!framevr::locate_sight(contact,0,0,0,0).radius);
+       expect(storage.m[9], base[0]-.05f);
+       expect(storage.m[10], base[1]+.15f);
+       expect(storage.m[11], base[2]-e.position[0]);
+diff --git a/tools/frame/test_dashboard.cpp b/tools/frame/test_dashboard.cpp
+index 76846aa..d284ebf 100644
+--- a/tools/frame/test_dashboard.cpp
++++ b/tools/frame/test_dashboard.cpp
+@@ -17,7 +17,8 @@ int main() {
+       assert(D::hit(offset(k.centre,{0,0,1},.09f),{0,0,-1},true)==i+1);
+     assert(D::hit(origin,ray)==(i+1==D::Exit ? 0 : i+1));
+     assert(D::hit(origin,n,true)==0);
+-    assert(D::hit(offset(k.centre,n,.7f),ray,true)==0);
++    assert(D::hit(offset(k.centre,n,.7f),ray,true)==(i+1==D::Exit ? D::Exit : 0));
++    assert(D::hit(offset(k.centre,n,1.2f),ray,true)==0);
+     assert(D::hit(offset(origin,k.right,k.half_width+.004f),ray,true)!=i+1);
+     assert(D::hit(offset(origin,k.up,k.half_height+.004f),ray,true)!=i+1);
+   }
+@@ -52,6 +53,12 @@ int main() {
+       step(k,false,false);
+       assert(step(k,true,true)==k);
+     }
++    panel.clear();
++    panel.pause_key = true;
++    step(0,false,false);
++    assert(step(D::Exit,true,true)==D::Exit);
++    assert(!step(D::Exit,true,true));
++    step(0,false,false);
+     for (int k : {D::Shutdown,D::Override,D::Alpha,D::Jettison}) {
+       step(0,false,false);
+       for (int i=0; i<hz/2; ++i) assert(!step(k,true,true));
+diff --git a/tools/frame/test_pilot.cpp b/tools/frame/test_pilot.cpp
+index cdd9f16..43e017a 100644
+--- a/tools/frame/test_pilot.cpp
++++ b/tools/frame/test_pilot.cpp
+@@ -13,6 +13,28 @@ static void close(float actual, float target) { assert(std::abs(actual - target)
+ int main() {
+   for (int hz : {72, 90, 120}) {
+     const float dt = 1.f / hz;
++    MenuPointer menu;
++    auto point = [&](float x, bool trigger, bool accept, XrVector2f move = {}) {
++      menu.update({x,.19f,-.4f},{0,0,-1},true,move,1.5f,trigger,accept,dt);
++    };
++    point(.475f,true,false);
++    assert(!menu.select); // Trigger held through the transition.
++    point(.475f,false,false);
++    close(menu.x,.5f); close(menu.y,-.3f);
++    point(.475f,true,false);
++    assert(menu.select);
++    point(1.1f,false,false);
++    point(1.1f,true,false);
++    assert(!menu.select);
++    point(.475f,true,false);
++    assert(!menu.select); // A drag from outside cannot click a control.
++    for (int n=0;n<hz;++n) point(.475f,false,false,{-1,.1f});
++    close(menu.x,-.998f); close(menu.y,-.54f);
++    point(.48f,false,true);
++    assert(menu.select);
++    close(menu.x,-.998f);
++    point(-.475f,false,false);
++    close(menu.x,-.5f);
+     WristAim w;
+     close(w.sample(true, yaw(179), dt).x, 0);
+     float dx = 0;

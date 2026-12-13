@@ -2,12 +2,13 @@
 """Pack only the release files listed below. Run with PROGRAM_DIRECTORY OUTPUT_DIRECTORY."""
 from pathlib import Path
 import hashlib
+import json
 import sys
 from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
 
-NAME = "MW3VR-v0.1.0-SteamFrame"
+NAME = "MW3VR-v0.1.1-SteamFrame"
 HERE = Path(__file__).resolve().parent
-INSTALLER = ['install-mw3vr.sh', 'install.py', 'README.md', 'steam.py']
+INSTALLER = ['install-mw3vr.sh', 'install.py', 'README.md', 'CONTROLS.md', 'LICENSE', 'steam.py']
 PROGRAM = ['app/assets/fonts/Anton-OFL.txt',
  'app/assets/fonts/Anton-Regular.ttf',
  'app/assets/fonts/Liberation-OFL.txt',
@@ -56,6 +57,8 @@ def main():
     output.mkdir(parents=True, exist_ok=True)
     target = output / (NAME + "-install.zip")
     listing = []
+    # Record every component of this cockpit build together.
+    program_hashes = {}
     with ZipFile(target, "w") as archive:
         def add(name, data):
             item = ZipInfo(NAME + "/" + name)
@@ -64,7 +67,7 @@ def main():
             archive.writestr(item, data, compress_type=ZIP_DEFLATED)
             listing.append(hashlib.sha256(data).hexdigest() + "  " + name + "\n")
         for path in INSTALLER:
-            if path == "README.md":
+            if path in ("README.md", "CONTROLS.md", "LICENSE"):
                 base = HERE.parent.parent if HERE.name == "frame-release" else HERE.parent
             elif path in ("changes.json", "prepare-source.py"):
                 base = HERE.parent
@@ -79,7 +82,11 @@ def main():
             if (".so" in src.name or src.name in ("ironwail", "Doom3Frame", "Lambda1VR", "mw3", "mw3pm")) and (
                     data[:6] != b"\x7fELF\x02\x01" or data[18:20] != b"\xb7\x00"):
                 sys.exit(f"Expected a Linux ARM64 binary for {path}")
+            program_hashes[path] = hashlib.sha256(data).hexdigest()
             add("package/" + path, data)
+        info = {"engine_revision": "397e07d4033b89ccf7b1687f5ec7403e1e3acc8c", "target": "aarch64-linux-gnu",
+                "sha256": program_hashes}
+        add("BUILD-METADATA.json", (json.dumps(info, indent=2) + "\n").encode())
         add("files.sha256", "".join(listing).encode())
     with target.open("rb") as stream:
         sha = hashlib.file_digest(stream, "sha256").hexdigest()
